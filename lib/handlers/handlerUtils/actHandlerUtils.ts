@@ -1,10 +1,211 @@
-import { Page, Locator } from "@playwright/test";
+import { Page, Locator, FrameLocator } from "playwright";
 import { PlaywrightCommandException } from "../../../types/playwright";
 import { StagehandPage } from "../../StagehandPage";
-import { getNodeFromXpath } from "@/lib/dom/utils";
 import { Logger } from "../../../types/log";
 import { MethodHandlerContext } from "@/types/act";
-import { StagehandClickError } from "@/types/stagehandErrors";
+import {
+  StagehandClickError,
+  StagehandShadowRootMissingError,
+  StagehandShadowSegmentEmptyError,
+  StagehandShadowSegmentNotFoundError,
+} from "@/types/stagehandErrors";
+
+const IFRAME_STEP_RE = /^iframe(\[[^\]]+])?$/i;
+
+function stepToCss(step: string): string {
+  const m = step.match(/^([a-zA-Z*][\w-]*)(?:\[(\d+)])?$/);
+  if (!m) return step;
+  const [, tag, idxRaw] = m;
+  const idx = idxRaw ? Number(idxRaw) : null;
+  if (tag === "*") return idx ? `*:nth-child(${idx})` : `*`;
+  return idx ? `${tag}:nth-of-type(${idx})` : tag;
+}
+
+const buildDirect = (steps: string[]) => steps.map(stepToCss).join(" > ");
+const buildDesc = (steps: string[]) => steps.map(stepToCss).join(" ");
+
+/** Resolve one contiguous shadow segment and return a stable Locator. */
+async function resolveShadowSegment(
+  hostLoc: Locator,
+  shadowSteps: string[],
+  attr = "data-__stagehand-id",
+  timeout = 1500,
+): Promise<Locator> {
+  const direct = buildDirect(shadowSteps);
+  const desc = buildDesc(shadowSteps);
+
+  type Result = { id: string | null; noRoot: boolean };
+
+  const { id, noRoot } = await hostLoc.evaluate<
+    Result,
+    { direct: string; desc: string; attr: string; timeout: number }
+  >(
+    (host, { direct, desc, attr, timeout }) => {
+      interface StagehandClosedAccess {
+        getClosedRoot?: (h: Element) => ShadowRoot | undefined;
+      }
+      const backdoor = (
+        window as Window & {
+          __stagehand__?: StagehandClosedAccess;
+        }
+      ).__stagehand__;
+
+      const root =
+        (host as HTMLElement).shadowRoot ?? backdoor?.getClosedRoot?.(host);
+      if (!root) return { id: null, noRoot: true };
+
+      const tryFind = () =>
+        (root.querySelector(direct) as Element | null) ??
+        (root.querySelector(desc) as Element | null);
+
+      return new Promise<Result>((resolve) => {
+        const mark = (el: Element): Result => {
+          let v = el.getAttribute(attr);
+          if (!v) {
+            v =
+              "sh_" +
+              Math.random().toString(36).slice(2) +
+              Date.now().toString(36);
+            el.setAttribute(attr, v);
+          }
+          return { id: v, noRoot: false };
+        };
+
+        const first = tryFind();
+        if (first) return resolve(mark(first));
+
+        const start = Date.now();
+        const tick = () => {
+          const el = tryFind();
+          if (el) return resolve(mark(el));
+          if (Date.now() - start >= timeout)
+            return resolve({ id: null, noRoot: false });
+          setTimeout(tick, 50);
+        };
+        tick();
+      });
+    },
+    { direct, desc, attr, timeout },
+  );
+
+  if (noRoot) {
+    throw new StagehandShadowRootMissingError(
+      `segment='${shadowSteps.join("/")}'`,
+    );
+  }
+  if (!id) {
+    throw new StagehandShadowSegmentNotFoundError(shadowSteps.join("/"));
+  }
+
+  return hostLoc.locator(`stagehand=${id}`);
+}
+
+export async function deepLocatorWithShadow(
+  root: Page | FrameLocator,
+  xpath: string,
+): Promise<Locator> {
+  // 1 ─ prepend with slash if not already included
+  if (!xpath.startsWith("/")) xpath = "/" + xpath;
+  const tokens = xpath.split("/"); // keep "" from "//"
+
+  let ctx: Page | FrameLocator | Locator = root;
+  let buffer: string[] = [];
+  let elementScoped = false;
+
+  const xp = () => (elementScoped ? "xpath=./" : "xpath=/");
+
+  const flushIntoFrame = () => {
+    if (!buffer.length) return;
+    ctx = (ctx as Page | FrameLocator | Locator).frameLocator(
+      xp() + buffer.join("/"),
+    );
+    buffer = [];
+    elementScoped = false;
+  };
+
+  const flushIntoLocator = () => {
+    if (!buffer.length) return;
+    ctx = (ctx as Page | FrameLocator | Locator).locator(
+      xp() + buffer.join("/"),
+    );
+    buffer = [];
+    elementScoped = true;
+  };
+
+  for (let i = 1; i < tokens.length; i++) {
+    const step = tokens[i];
+
+    // Shadow hop: “//”
+    if (step === "") {
+      flushIntoLocator();
+
+      // collect full shadow segment until next hop/iframe/end
+      const seg: string[] = [];
+      let j = i + 1;
+      for (; j < tokens.length; j++) {
+        const t = tokens[j];
+        if (t === "" || IFRAME_STEP_RE.test(t)) break;
+        seg.push(t);
+      }
+      if (!seg.length) throw new StagehandShadowSegmentEmptyError();
+
+      // resolve inside the shadow root
+      ctx = await resolveShadowSegment(ctx as Locator, seg);
+      elementScoped = true;
+
+      i = j - 1;
+      continue;
+    }
+
+    // Normal DOM step
+    buffer.push(step);
+
+    // iframe hop → descend into frame
+    if (IFRAME_STEP_RE.test(step)) flushIntoFrame();
+  }
+
+  if (buffer.length === 0) {
+    // If we’re already element-scoped, we already have the final Locator.
+    if (elementScoped) return ctx as Locator;
+
+    // Otherwise (page/frame scoped), return the root element of the current doc.
+    return (ctx as Page | FrameLocator).locator("xpath=/");
+  }
+
+  // Otherwise, resolve the remaining buffered steps.
+  return (ctx as Page | FrameLocator | Locator).locator(
+    xp() + buffer.join("/"),
+  );
+}
+
+export function deepLocator(root: Page | FrameLocator, xpath: string): Locator {
+  // 1 ─ prepend with slash if not already included
+  if (!xpath.startsWith("/")) xpath = "/" + xpath;
+
+  // 2 ─ split into steps, accumulate until we hit an iframe step
+  const steps = xpath.split("/").filter(Boolean); // tokens
+  let ctx: Page | FrameLocator = root;
+  let buffer: string[] = [];
+
+  const flushIntoFrame = () => {
+    if (buffer.length === 0) return;
+    const selector = "xpath=/" + buffer.join("/");
+    ctx = (ctx as Page | FrameLocator).frameLocator(selector);
+    buffer = [];
+  };
+
+  for (const step of steps) {
+    buffer.push(step);
+    if (IFRAME_STEP_RE.test(step)) {
+      // we've included the <iframe> element in buffer ⇒ descend
+      flushIntoFrame();
+    }
+  }
+
+  // 3 ─ whatever is left in buffer addresses the target *inside* the last ctx
+  const finalSelector = "xpath=/" + buffer.join("/");
+  return (ctx as Page | FrameLocator).locator(finalSelector);
+}
 
 /**
  * A mapping of playwright methods that may be chosen by the LLM to their
@@ -24,10 +225,11 @@ export const methodHandlerMap: Record<
   click: clickElement,
   nextChunk: scrollToNextChunk,
   prevChunk: scrollToPreviousChunk,
+  selectOptionFromDropdown: selectOption,
 };
 
 export async function scrollToNextChunk(ctx: MethodHandlerContext) {
-  const { stagehandPage, xpath, logger } = ctx;
+  const { locator, logger, xpath } = ctx;
 
   logger({
     category: "action",
@@ -39,41 +241,45 @@ export async function scrollToNextChunk(ctx: MethodHandlerContext) {
   });
 
   try {
-    await stagehandPage.page.evaluate(
-      ({ xpath }) => {
-        const elementNode = getNodeFromXpath(xpath);
-        if (!elementNode || elementNode.nodeType !== Node.ELEMENT_NODE) {
-          console.warn(`Could not locate element to scroll by its height.`);
-          return Promise.resolve();
-        }
+    await locator.evaluate(
+      (element) => {
+        const waitForScrollEnd = (el: HTMLElement | Element) =>
+          new Promise<void>((resolve) => {
+            let last = el.scrollTop ?? 0;
+            const check = () => {
+              const cur = el.scrollTop ?? 0;
+              if (cur === last) return resolve();
+              last = cur;
+              requestAnimationFrame(check);
+            };
+            requestAnimationFrame(check);
+          });
 
-        const element = elementNode as HTMLElement;
         const tagName = element.tagName.toLowerCase();
-        let height: number;
 
         if (tagName === "html" || tagName === "body") {
-          height = window.visualViewport.height;
-          window.scrollBy({
-            top: height,
-            left: 0,
-            behavior: "smooth",
-          });
+          const height = window.visualViewport?.height ?? window.innerHeight;
 
-          const scrollingEl =
-            document.scrollingElement || document.documentElement;
-          return window.waitForElementScrollEnd(scrollingEl as HTMLElement);
-        } else {
-          height = element.getBoundingClientRect().height;
-          element.scrollBy({
-            top: height,
-            left: 0,
-            behavior: "smooth",
-          });
+          window.scrollBy({ top: height, left: 0, behavior: "smooth" });
 
-          return window.waitForElementScrollEnd(element);
+          const scrollingRoot = (document.scrollingElement ??
+            document.documentElement) as HTMLElement;
+
+          return waitForScrollEnd(scrollingRoot);
         }
+
+        const height = (element as HTMLElement).getBoundingClientRect().height;
+
+        (element as HTMLElement).scrollBy({
+          top: height,
+          left: 0,
+          behavior: "smooth",
+        });
+
+        return waitForScrollEnd(element);
       },
-      { xpath },
+      undefined,
+      { timeout: 10_000 },
     );
   } catch (e) {
     logger({
@@ -91,7 +297,7 @@ export async function scrollToNextChunk(ctx: MethodHandlerContext) {
 }
 
 export async function scrollToPreviousChunk(ctx: MethodHandlerContext) {
-  const { stagehandPage, xpath, logger } = ctx;
+  const { locator, logger, xpath } = ctx;
 
   logger({
     category: "action",
@@ -103,40 +309,41 @@ export async function scrollToPreviousChunk(ctx: MethodHandlerContext) {
   });
 
   try {
-    await stagehandPage.page.evaluate(
-      ({ xpath }) => {
-        const elementNode = getNodeFromXpath(xpath);
-        if (!elementNode || elementNode.nodeType !== Node.ELEMENT_NODE) {
-          console.warn(`Could not locate element to scroll by its height.`);
-          return Promise.resolve();
-        }
+    await locator.evaluate(
+      (element) => {
+        const waitForScrollEnd = (el: HTMLElement | Element) =>
+          new Promise<void>((resolve) => {
+            let last = el.scrollTop ?? 0;
+            const check = () => {
+              const cur = el.scrollTop ?? 0;
+              if (cur === last) return resolve();
+              last = cur;
+              requestAnimationFrame(check);
+            };
+            requestAnimationFrame(check);
+          });
 
-        const element = elementNode as HTMLElement;
         const tagName = element.tagName.toLowerCase();
-        let height: number;
 
         if (tagName === "html" || tagName === "body") {
-          height = window.visualViewport.height;
-          window.scrollBy({
-            top: -height,
-            left: 0,
-            behavior: "smooth",
-          });
+          const height = window.visualViewport?.height ?? window.innerHeight;
+          window.scrollBy({ top: -height, left: 0, behavior: "smooth" });
 
-          const scrollingEl =
-            document.scrollingElement || document.documentElement;
-          return window.waitForElementScrollEnd(scrollingEl as HTMLElement);
-        } else {
-          height = element.getBoundingClientRect().height;
-          element.scrollBy({
-            top: -height,
-            left: 0,
-            behavior: "smooth",
-          });
-          return window.waitForElementScrollEnd(element);
+          const rootScrollingEl = (document.scrollingElement ??
+            document.documentElement) as HTMLElement;
+
+          return waitForScrollEnd(rootScrollingEl);
         }
+        const height = (element as HTMLElement).getBoundingClientRect().height;
+        (element as HTMLElement).scrollBy({
+          top: -height,
+          left: 0,
+          behavior: "smooth",
+        });
+        return waitForScrollEnd(element);
       },
-      { xpath },
+      undefined,
+      { timeout: 10_000 },
     );
   } catch (e) {
     logger({
@@ -185,7 +392,7 @@ export async function scrollElementIntoView(ctx: MethodHandlerContext) {
 }
 
 export async function scrollElementToPercentage(ctx: MethodHandlerContext) {
-  const { args, stagehandPage, xpath, logger } = ctx;
+  const { args, xpath, logger, locator } = ctx;
 
   logger({
     category: "action",
@@ -200,21 +407,14 @@ export async function scrollElementToPercentage(ctx: MethodHandlerContext) {
   try {
     const [yArg = "0%"] = args as string[];
 
-    await stagehandPage.page.evaluate(
-      ({ xpath, yArg }) => {
+    await locator.evaluate<void, { yArg: string }>(
+      (element, { yArg }) => {
         function parsePercent(val: string): number {
           const cleaned = val.trim().replace("%", "");
           const num = parseFloat(cleaned);
           return Number.isNaN(num) ? 0 : Math.max(0, Math.min(num, 100));
         }
 
-        const elementNode = getNodeFromXpath(xpath);
-        if (!elementNode || elementNode.nodeType !== Node.ELEMENT_NODE) {
-          console.warn(`Could not locate element to scroll on.`);
-          return;
-        }
-
-        const element = elementNode as HTMLElement;
         const yPct = parsePercent(yArg);
 
         if (element.tagName.toLowerCase() === "html") {
@@ -237,7 +437,8 @@ export async function scrollElementToPercentage(ctx: MethodHandlerContext) {
           });
         }
       },
-      { xpath, yArg },
+      { yArg },
+      { timeout: 10_000 },
     );
   } catch (e) {
     logger({
@@ -314,6 +515,26 @@ export async function pressKey(ctx: MethodHandlerContext) {
   }
 }
 
+export async function selectOption(ctx: MethodHandlerContext) {
+  const { locator, xpath, args, logger } = ctx;
+  try {
+    const text = args[0]?.toString() || "";
+    await locator.selectOption(text, { timeout: 5000 });
+  } catch (e) {
+    logger({
+      category: "action",
+      message: "error selecting option",
+      level: 0,
+      auxiliary: {
+        error: { value: e.message, type: "string" },
+        trace: { value: e.stack, type: "string" },
+        xpath: { value: xpath, type: "string" },
+      },
+    });
+    throw new PlaywrightCommandException(e.message);
+  }
+}
+
 export async function clickElement(ctx: MethodHandlerContext) {
   const {
     locator,
@@ -338,13 +559,11 @@ export async function clickElement(ctx: MethodHandlerContext) {
   });
 
   try {
-    await locator.evaluate((el) => {
-      (el as HTMLElement).click();
-    });
+    await locator.click({ timeout: 3_500 });
   } catch (e) {
     logger({
       category: "action",
-      message: "error performing click",
+      message: "Playwright click failed, falling back to JS click",
       level: 1,
       auxiliary: {
         error: { value: e.message, type: "string" },
@@ -354,7 +573,26 @@ export async function clickElement(ctx: MethodHandlerContext) {
         args: { value: JSON.stringify(args), type: "object" },
       },
     });
-    throw new StagehandClickError(xpath, e.message);
+
+    try {
+      await locator.evaluate((el) => (el as HTMLElement).click(), undefined, {
+        timeout: 3_500,
+      });
+    } catch (e) {
+      logger({
+        category: "action",
+        message: "error performing click (JS fallback)",
+        level: 0,
+        auxiliary: {
+          error: { value: e.message, type: "string" },
+          trace: { value: e.stack, type: "string" },
+          xpath: { value: xpath, type: "string" },
+          method: { value: "click", type: "string" },
+          args: { value: JSON.stringify(args), type: "object" },
+        },
+      });
+      throw new StagehandClickError(xpath, e.message);
+    }
   }
 
   await handlePossiblePageNavigation(
@@ -450,8 +688,6 @@ async function handlePossiblePageNavigation(
         url: { value: newOpenedTab.url(), type: "string" },
       },
     });
-    await newOpenedTab.close();
-    await stagehandPage.page.goto(newOpenedTab.url());
     await stagehandPage.page.waitForLoadState("domcontentloaded");
   }
 

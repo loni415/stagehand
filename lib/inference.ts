@@ -1,4 +1,4 @@
-import { z } from "zod";
+import { z } from "zod/v3";
 import { LogLine } from "../types/log";
 import { ChatMessage, LLMClient } from "./llm/LLMClient";
 import {
@@ -69,6 +69,7 @@ export async function extract({
   type MetadataResponse = z.infer<typeof metadataSchema>;
 
   const isUsingAnthropic = llmClient.type === "anthropic";
+  const isGPT5 = llmClient.modelName.includes("gpt-5"); // TODO: remove this as we update support for gpt-5 configuration options
 
   const extractCallMessages: ChatMessage[] = [
     buildExtractSystemPrompt(isUsingAnthropic, userProvidedInstructions),
@@ -100,7 +101,7 @@ export async function extract({
           schema,
           name: "Extraction",
         },
-        temperature: 0.1,
+        temperature: isGPT5 ? 1 : 0.1,
         top_p: 1,
         frequency_penalty: 0,
         presence_penalty: 0,
@@ -167,7 +168,7 @@ export async function extract({
           name: "Metadata",
           schema: metadataSchema,
         },
-        temperature: 0.1,
+        temperature: isGPT5 ? 1 : 0.1,
         top_p: 1,
         frequency_penalty: 0,
         presence_penalty: 0,
@@ -254,11 +255,17 @@ export async function observe({
   logInferenceToFile?: boolean;
   fromAct?: boolean;
 }) {
+  const isGPT5 = llmClient.modelName.includes("gpt-5"); // TODO: remove this as we update support for gpt-5 configuration options
+
   const observeSchema = z.object({
     elements: z
       .array(
         z.object({
-          elementId: z.number().describe("the number of the element"),
+          elementId: z
+            .string()
+            .describe(
+              "the ID string associated with the element. Never include surrounding square brackets. This field must follow the format of 'number-number'.",
+            ),
           description: z
             .string()
             .describe(
@@ -317,7 +324,7 @@ export async function observe({
         schema: observeSchema,
         name: "Observation",
       },
-      temperature: 0.1,
+      temperature: isGPT5 ? 1 : 0.1,
       top_p: 1,
       frequency_penalty: 0,
       presence_penalty: 0,
@@ -360,7 +367,7 @@ export async function observe({
   const parsedElements =
     observeData.elements?.map((el) => {
       const base = {
-        elementId: Number(el.elementId),
+        elementId: el.elementId,
         description: String(el.description),
       };
       if (returnAction) {

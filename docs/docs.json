@@ -8,54 +8,103 @@
     "dark": "#FFC83C"
   },
   "favicon": "/images/favicon.svg",
+  "seo": {
+    "indexing": "all",
+    "metatags": {
+      "og:type": "website",
+      "og:site_name": "Stagehand Docs"
+    }
+  },
   "navigation": {
     "groups": [
       {
-        "group": "Get Started",
+        "group": "First Steps",
         "pages": [
-          "get_started/introduction",
-          "get_started/quickstart",
-          "get_started/integrate_stagehand"
+          "first-steps/introduction",
+          "first-steps/quickstart",
+          "first-steps/installation",
+          "first-steps/ai-rules"
         ]
       },
       {
-        "group": "Concepts",
-        "pages": ["concepts/act", "concepts/agent"]
+        "group": "The Basics",
+        "pages": [
+          "basics/act",
+          "basics/extract",
+          "basics/observe",
+          "basics/agent"
+        ]
       },
       {
-        "group": "Playbooks",
+        "group": "Configuration",
         "pages": [
-          "examples/best_practices",
-          "examples/caching",
-          "examples/running_evals",
-          "examples/nextjs",
-          "examples/custom_llms",
-          "examples/customize_browser",
-          "examples/computer_use",
-          "examples/contributing"
+          "configuration/browser",
+          "configuration/observability",
+          "configuration/logging",
+          "configuration/models",
+          "configuration/evals"
+        ]
+      },
+      {
+        "group": "Best Practices",
+        "pages": [
+          "best-practices/caching",
+          "best-practices/cost-optimization",
+          "best-practices/using-multiple-tabs",
+          "best-practices/working-with-iframes",
+          "best-practices/deployments",
+          "best-practices/computer-use",
+          "best-practices/contributing",
+          "best-practices/playwright-interop",
+          "best-practices/build-agent",
+          "best-practices/agent-fallbacks",
+          "best-practices/prompting-best-practices",
+          "best-practices/mcp-integrations",
+          "best-practices/speed-optimization"
         ]
       },
       {
         "group": "Integrations",
         "pages": [
-          "integrations/langchain",
-          "integrations/windsurf",
-          "integrations/mcp-server",
-          "integrations/cursor",
-          "integrations/cline",
-          "integrations/claude-code",
-          "integrations/crew-ai"
+          {
+            "group": "MCP Server",
+            "pages": [
+              "integrations/mcp/introduction",
+              "integrations/mcp/setup",
+              "integrations/mcp/tools",
+              "integrations/mcp/configuration"
+            ]
+          },
+          {
+            "group": "CrewAI",
+            "pages": [
+              "integrations/crew-ai/introduction",
+              "integrations/crew-ai/configuration"
+            ]
+          },
+          {
+            "group": "Langchain",
+            "pages": [
+              "integrations/langchain/introduction",
+              "integrations/langchain/configuration"
+            ]
+          },
+          {
+            "group": "Next.js + Vercel",
+            "pages": [
+              "integrations/vercel/introduction",
+              "integrations/vercel/configuration"
+            ]
+          }
         ]
       },
       {
         "group": "Reference",
         "pages": [
-          "reference/initialization_config",
-          "reference/agent",
-          "reference/act",
-          "reference/extract",
-          "reference/observe",
-          "reference/playwright_interop"
+          "references/act",
+          "references/extract",
+          "references/observe",
+          "references/agent"
         ]
       }
     ],
@@ -67,17 +116,17 @@
           "icon": "scroll"
         },
         {
-          "anchor": "Reference",
-          "href": "https://docs.stagehand.dev/reference/introduction",
+          "anchor": "Stagehand by Browserbase",
+          "href": "https://docs.stagehand.dev/first-steps/introduction",
           "icon": "code"
         }
       ]
     }
   },
   "logo": {
-    "light": "/images/logo_light.svg",
-    "dark": "/images/logo_dark.svg",
-    "href": "https://docs.stagehand.dev"
+    "light": "/logo/light_logo.png",
+    "dark": "/logo/dark_logo.png",
+    "href": "https://stagehand.dev"
   },
   "navbar": {
     "links": [
@@ -96,8 +145,12 @@
     }
   },
   "integrations": {
-    "koala": {
-      "publicApiKey": "pk_6e508a479e95d94298f034e98ec54590ccf4"
+    "posthog": {
+      "apiKey": "phc_hmwkFrlc9UVrdE1jyG8AEKoCQCSr8dScjsRpKoLBEiV",
+      "apiHost": "https://us.i.posthog.com"
     }
+  },
+  "contextual": {
+    "options": ["copy", "chatgpt", "claude", "view"]
   }
 }

@@ -1,11 +1,13 @@
 import Browserbase from "@browserbasehq/sdk";
-import { z } from "zod";
+import { Client } from "@modelcontextprotocol/sdk/dist/esm/client";
+import { ToolSet } from "ai";
+import { Cookie } from "playwright";
+import { z } from "zod/v3";
+import { LLMClient } from "../lib/llm/LLMClient";
 import { LLMProvider } from "../lib/llm/LLMProvider";
+import { AgentProviderType } from "./agent";
 import { LogLine } from "./log";
 import { AvailableModel, ClientOptions } from "./model";
-import { LLMClient } from "../lib/llm/LLMClient";
-import { Cookie } from "@playwright/test";
-import { AgentProviderType } from "./agent";
 
 export interface ConstructorParams {
   /**
@@ -44,8 +46,12 @@ export interface ConstructorParams {
   /**
    * The parameters to use for creating a Browserbase session
    * See https://docs.browserbase.com/reference/api/create-a-session
+   * Note: projectId is optional here as it will use the main projectId parameter if not provided
    */
-  browserbaseSessionCreateParams?: Browserbase.Sessions.SessionCreateParams;
+  browserbaseSessionCreateParams?: Omit<
+    Browserbase.Sessions.SessionCreateParams,
+    "projectId"
+  > & { projectId?: string };
   /**
    * Enable caching of LLM responses
    * @default true
@@ -96,6 +102,10 @@ export interface ConstructorParams {
    * Disable Pino (helpful for Next.js or test environments)
    */
   disablePino?: boolean;
+  /**
+   * Experimental Flag: Enables the latest experimental features
+   */
+  experimental?: boolean;
 }
 
 export interface InitResult {
@@ -111,6 +121,8 @@ export interface ActOptions {
   variables?: Record<string, string>;
   domSettleTimeoutMs?: number;
   timeoutMs?: number;
+  iframes?: boolean;
+  frameId?: string;
 }
 
 export interface ActResult {
@@ -130,6 +142,8 @@ export interface ExtractOptions<T extends z.AnyZodObject> {
    */
   useTextExtract?: boolean;
   selector?: string;
+  iframes?: boolean;
+  frameId?: string;
 }
 
 export type ExtractResult<T extends z.AnyZodObject> = z.infer<T>;
@@ -145,6 +159,8 @@ export interface ObserveOptions {
    */
   onlyVisible?: boolean;
   drawOverlay?: boolean;
+  iframes?: boolean;
+  frameId?: string;
 }
 
 export interface ObserveResult {
@@ -174,6 +190,7 @@ export interface LocalBrowserLaunchOptions {
   };
   tracesDir?: string;
   userDataDir?: string;
+  preserveUserDataDir?: boolean;
   acceptDownloads?: boolean;
   downloadsPath?: string;
   extraHTTPHeaders?: Record<string, string>;
@@ -258,13 +275,28 @@ export interface AgentConfig {
    */
   model?: string;
   /**
+   * The model to use for tool execution (observe/act calls within agent tools).
+   * If not specified, inherits from the main model configuration.
+   * Format: "provider/model" (e.g., "openai/gpt-4o-mini", "google/gemini-2.0-flash-exp")
+   */
+  executionModel?: string;
+  /**
    * Custom instructions to provide to the agent
    */
   instructions?: string;
+
   /**
    * Additional options to pass to the agent client
    */
   options?: Record<string, unknown>;
+  /**
+   * MCP integrations - Array of Client objects
+   */
+  integrations?: (Client | string)[];
+  /**
+   * Tools passed to the agent client
+   */
+  tools?: ToolSet;
 }
 
 export enum StagehandFunctionName {

@@ -1,10 +1,11 @@
-import { ZodFirstPartyTypeKind as Kind, z } from "zod";
+import { ID_PATTERN } from "@/types/context";
+import { ZodSchemaValidationError } from "@/types/stagehandErrors";
+import { Schema, Type } from "@google/genai";
+import { ZodFirstPartyTypeKind as Kind, z, ZodTypeAny } from "zod/v3";
 import { ObserveResult, Page } from ".";
 import { LogLine } from "../types/log";
-import { ZodPathSegments } from "../types/stagehand";
-import { Schema, Type } from "@google/genai";
 import { ModelProvider } from "../types/model";
-import { ZodSchemaValidationError } from "@/types/stagehandErrors";
+import { ZodPathSegments } from "../types/stagehand";
 
 export function validateZodSchema(schema: z.ZodTypeAny, data: unknown) {
   const result = schema.safeParse(data);
@@ -226,7 +227,7 @@ export function transformSchema(
         (check: { kind: string }) => check.kind === "url",
       ) ?? false;
     if (hasUrlCheck) {
-      return [makeIdNumberSchema(schema as z.ZodString), [{ segments: [] }]];
+      return [makeIdStringSchema(schema as z.ZodString), [{ segments: [] }]];
     }
     return [schema, []];
   }
@@ -385,9 +386,7 @@ export function injectUrls(
 
   if (key === "*") {
     if (Array.isArray(obj)) {
-      for (const item of obj) {
-        injectUrls(item, rest, idToUrlMapping);
-      }
+      for (const item of obj) injectUrls(item, rest, idToUrlMapping);
     }
     return;
   }
@@ -396,9 +395,16 @@ export function injectUrls(
     const record = obj as Record<string | number, unknown>;
     if (path.length === 1) {
       const fieldValue = record[key];
-      if (typeof fieldValue === "number") {
-        const mappedUrl = idToUrlMapping[String(fieldValue)];
-        record[key] = mappedUrl ?? ``;
+
+      const id =
+        typeof fieldValue === "number"
+          ? String(fieldValue)
+          : typeof fieldValue === "string" && ID_PATTERN.test(fieldValue)
+            ? fieldValue
+            : undefined;
+
+      if (id !== undefined) {
+        record[key] = idToUrlMapping[id] ?? "";
       }
     } else {
       injectUrls(record[key], rest, idToUrlMapping);
@@ -410,7 +416,7 @@ function isKind(s: z.ZodTypeAny, kind: Kind): boolean {
   return (s as z.ZodTypeAny)._def.typeName === kind;
 }
 
-function makeIdNumberSchema(orig: z.ZodString): z.ZodNumber {
+function makeIdStringSchema(orig: z.ZodString): z.ZodString {
   const userDesc =
     // Zod ≥3.23 exposes .description directly; fall back to _def for older minor versions
     (orig as unknown as { description?: string }).description ??
@@ -419,13 +425,14 @@ function makeIdNumberSchema(orig: z.ZodString): z.ZodNumber {
     "";
 
   const base =
-    "This field must be filled with the numerical ID of the link element";
+    "This field must be the element-ID in the form 'frameId-backendId' " +
+    '(e.g. "0-432").';
   const composed =
     userDesc.trim().length > 0
       ? `${base} that follows this user-defined description: ${userDesc}`
       : base;
 
-  return z.number().describe(composed);
+  return z.string().regex(ID_PATTERN).describe(composed);
 }
 
 /**
@@ -484,4 +491,98 @@ export function loadApiKeyFromEnv(
   });
 
   return undefined;
+}
+
+export function trimTrailingTextNode(
+  path: string | undefined,
+): string | undefined {
+  return path?.replace(/\/text\(\)(\[\d+\])?$/iu, "");
+}
+
+// TODO: move to separate types file
+export interface JsonSchemaProperty {
+  type: string;
+  enum?: unknown[];
+  items?: JsonSchemaProperty;
+  properties?: Record<string, JsonSchemaProperty>;
+  required?: string[];
+  minimum?: number;
+  maximum?: number;
+  description?: string;
+}
+export interface JsonSchema extends JsonSchemaProperty {
+  type: string;
+}
+
+/**
+ * Converts a JSON Schema object to a Zod schema
+ * @param schema The JSON Schema object to convert
+ * @returns A Zod schema equivalent to the input JSON Schema
+ */
+export function jsonSchemaToZod(schema: JsonSchema): ZodTypeAny {
+  switch (schema.type) {
+    case "object":
+      if (schema.properties) {
+        const shape: Record<string, ZodTypeAny> = {};
+        for (const key in schema.properties) {
+          shape[key] = jsonSchemaToZod(schema.properties[key]);
+        }
+        let zodObject = z.object(shape);
+        if (schema.required && Array.isArray(schema.required)) {
+          const requiredFields = schema.required.reduce<Record<string, true>>(
+            (acc, field) => ({ ...acc, [field]: true }),
+            {},
+          );
+          zodObject = zodObject.partial().required(requiredFields);
+        }
+        if (schema.description) {
+          zodObject = zodObject.describe(schema.description);
+        }
+        return zodObject;
+      } else {
+        return z.object({});
+      }
+    case "array":
+      if (schema.items) {
+        let zodArray = z.array(jsonSchemaToZod(schema.items));
+        if (schema.description) {
+          zodArray = zodArray.describe(schema.description);
+        }
+        return zodArray;
+      } else {
+        return z.array(z.any());
+      }
+    case "string": {
+      if (schema.enum) {
+        return z.string().refine((val) => schema.enum!.includes(val));
+      }
+      let zodString = z.string();
+      if (schema.description) {
+        zodString = zodString.describe(schema.description);
+      }
+      return zodString;
+    }
+    case "number": {
+      let zodNumber = z.number();
+      if (schema.minimum !== undefined) {
+        zodNumber = zodNumber.min(schema.minimum);
+      }
+      if (schema.maximum !== undefined) {
+        zodNumber = zodNumber.max(schema.maximum);
+      }
+      if (schema.description) {
+        zodNumber = zodNumber.describe(schema.description);
+      }
+      return zodNumber;
+    }
+    case "boolean": {
+      let zodBoolean = z.boolean();
+      if (schema.description) {
+        zodBoolean = zodBoolean.describe(schema.description);
+      }
+      return zodBoolean;
+    }
+    default:
+      return z.any();
+  }
 }

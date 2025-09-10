@@ -2,19 +2,20 @@ import {
   CoreAssistantMessage,
   CoreMessage,
   CoreSystemMessage,
-  CoreTool,
   CoreUserMessage,
   generateObject,
   generateText,
   ImagePart,
   LanguageModel,
+  NoObjectGeneratedError,
   TextPart,
+  ToolSet,
 } from "ai";
-import { CreateChatCompletionOptions, LLMClient } from "./LLMClient";
+import { ChatCompletion } from "openai/resources";
 import { LogLine } from "../../types/log";
 import { AvailableModel } from "../../types/model";
-import { ChatCompletion } from "openai/resources";
 import { LLMCache } from "../cache/LLMCache";
+import { CreateChatCompletionOptions, LLMClient } from "./LLMClient";
 
 export class AISdkClient extends LLMClient {
   public type = "aisdk" as const;
@@ -41,6 +42,10 @@ export class AISdkClient extends LLMClient {
     this.enableCaching = enableCaching;
   }
 
+  public getLanguageModel(): LanguageModel {
+    return this.model;
+  }
+
   async createChatCompletion<T = ChatCompletion>({
     options,
   }: CreateChatCompletionOptions): Promise<T> {
@@ -50,7 +55,20 @@ export class AISdkClient extends LLMClient {
       level: 2,
       auxiliary: {
         options: {
-          value: JSON.stringify(options),
+          value: JSON.stringify({
+            ...options,
+            image: undefined,
+            messages: options.messages.map((msg) => ({
+              ...msg,
+              content: Array.isArray(msg.content)
+                ? msg.content.map((c) =>
+                    "image_url" in c
+                      ? { ...c, image_url: { url: "[IMAGE_REDACTED]" } }
+                      : c,
+                  )
+                : msg.content,
+            })),
+          }),
           type: "object",
         },
         modelName: {
@@ -156,19 +174,69 @@ export class AISdkClient extends LLMClient {
       };
     });
 
+    let objectResponse: Awaited<ReturnType<typeof generateObject>>;
+    const isGPT5 = this.model.modelId.includes("gpt-5");
     if (options.response_model) {
-      const response = await generateObject({
-        model: this.model,
-        messages: formattedMessages,
-        schema: options.response_model.schema,
-      });
+      try {
+        objectResponse = await generateObject({
+          model: this.model,
+          messages: formattedMessages,
+          schema: options.response_model.schema,
+          temperature: options.temperature,
+          providerOptions: isGPT5
+            ? {
+                openai: {
+                  textVerbosity: "low", // Making these the default for gpt-5 for now
+                  reasoningEffort: "minimal",
+                },
+              }
+            : undefined,
+        });
+      } catch (err) {
+        if (NoObjectGeneratedError.isInstance(err)) {
+          this.logger?.({
+            category: "AISDK error",
+            message: err.message,
+            level: 0,
+            auxiliary: {
+              cause: {
+                value: JSON.stringify(err.cause ?? {}),
+                type: "object",
+              },
+              text: {
+                value: err.text ?? "",
+                type: "string",
+              },
+              response: {
+                value: JSON.stringify(err.response ?? {}),
+                type: "object",
+              },
+              usage: {
+                value: JSON.stringify(err.usage ?? {}),
+                type: "object",
+              },
+              finishReason: {
+                value: err.finishReason ?? "unknown",
+                type: "string",
+              },
+              requestId: {
+                value: options.requestId,
+                type: "string",
+              },
+            },
+          });
+
+          throw err;
+        }
+        throw err;
+      }
 
       const result = {
-        data: response.object,
+        data: objectResponse.object,
         usage: {
-          prompt_tokens: response.usage.promptTokens ?? 0,
-          completion_tokens: response.usage.completionTokens ?? 0,
-          total_tokens: response.usage.totalTokens ?? 0,
+          prompt_tokens: objectResponse.usage.promptTokens ?? 0,
+          completion_tokens: objectResponse.usage.completionTokens ?? 0,
+          total_tokens: objectResponse.usage.totalTokens ?? 0,
         },
       } as T;
 
@@ -183,7 +251,19 @@ export class AISdkClient extends LLMClient {
               type: "string",
             },
             cacheOptions: {
-              value: JSON.stringify(cacheOptions),
+              value: JSON.stringify({
+                ...cacheOptions,
+                messages: cacheOptions.messages.map((msg) => ({
+                  ...msg,
+                  content: Array.isArray(msg.content)
+                    ? msg.content.map((c) =>
+                        "image_url" in c
+                          ? { ...c, image_url: { url: "[IMAGE_REDACTED]" } }
+                          : c,
+                      )
+                    : msg.content,
+                })),
+              }),
               type: "object",
             },
             response: {
@@ -198,10 +278,15 @@ export class AISdkClient extends LLMClient {
       this.logger?.({
         category: "aisdk",
         message: "response",
-        level: 2,
+        level: 1,
         auxiliary: {
           response: {
-            value: JSON.stringify(response),
+            value: JSON.stringify({
+              object: objectResponse.object,
+              usage: objectResponse.usage,
+              finishReason: objectResponse.finishReason,
+              // Omit request and response properties that might contain images
+            }),
             type: "object",
           },
           requestId: {
@@ -214,27 +299,65 @@ export class AISdkClient extends LLMClient {
       return result;
     }
 
-    const tools: Record<string, CoreTool> = {};
-
-    for (const rawTool of options.tools ?? []) {
-      tools[rawTool.name] = {
-        description: rawTool.description,
-        parameters: rawTool.parameters,
-      };
+    const tools: ToolSet = {};
+    if (options.tools && options.tools.length > 0) {
+      for (const tool of options.tools) {
+        tools[tool.name] = {
+          description: tool.description,
+          parameters: tool.parameters,
+        };
+      }
     }
 
-    const response = await generateText({
+    const textResponse = await generateText({
       model: this.model,
       messages: formattedMessages,
-      tools,
+      tools: Object.keys(tools).length > 0 ? tools : undefined,
+      toolChoice:
+        Object.keys(tools).length > 0
+          ? options.tool_choice === "required"
+            ? "required"
+            : options.tool_choice === "none"
+              ? "none"
+              : "auto"
+          : undefined,
+      temperature: options.temperature,
     });
 
+    // Transform AI SDK response to match LLMResponse format expected by operator handler
+    const transformedToolCalls = (textResponse.toolCalls || []).map(
+      (toolCall) => ({
+        id:
+          toolCall.toolCallId ||
+          `call_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
+        type: "function",
+        function: {
+          name: toolCall.toolName,
+          arguments: JSON.stringify(toolCall.args),
+        },
+      }),
+    );
+
     const result = {
-      data: response.text,
+      id: `chatcmpl_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
+      object: "chat.completion",
+      created: Math.floor(Date.now() / 1000),
+      model: this.model.modelId,
+      choices: [
+        {
+          index: 0,
+          message: {
+            role: "assistant",
+            content: textResponse.text || null,
+            tool_calls: transformedToolCalls,
+          },
+          finish_reason: textResponse.finishReason || "stop",
+        },
+      ],
       usage: {
-        prompt_tokens: response.usage.promptTokens ?? 0,
-        completion_tokens: response.usage.completionTokens ?? 0,
-        total_tokens: response.usage.totalTokens ?? 0,
+        prompt_tokens: textResponse.usage.promptTokens ?? 0,
+        completion_tokens: textResponse.usage.completionTokens ?? 0,
+        total_tokens: textResponse.usage.totalTokens ?? 0,
       },
     } as T;
 
@@ -249,7 +372,19 @@ export class AISdkClient extends LLMClient {
             type: "string",
           },
           cacheOptions: {
-            value: JSON.stringify(cacheOptions),
+            value: JSON.stringify({
+              ...cacheOptions,
+              messages: cacheOptions.messages.map((msg) => ({
+                ...msg,
+                content: Array.isArray(msg.content)
+                  ? msg.content.map((c) =>
+                      "image_url" in c
+                        ? { ...c, image_url: { url: "[IMAGE_REDACTED]" } }
+                        : c,
+                    )
+                  : msg.content,
+              })),
+            }),
             type: "object",
           },
           response: {
@@ -267,7 +402,12 @@ export class AISdkClient extends LLMClient {
       level: 2,
       auxiliary: {
         response: {
-          value: JSON.stringify(response),
+          value: JSON.stringify({
+            text: textResponse.text,
+            usage: textResponse.usage,
+            finishReason: textResponse.finishReason,
+            // Omit request and response properties that might contain images
+          }),
           type: "object",
         },
         requestId: {

@@ -1,7 +1,25 @@
 import { LogLine } from "./log";
+import { ObserveResult } from "./stagehand";
+
+export interface ActToolResult {
+  success: boolean;
+  action?: string;
+  error?: string;
+  isIframe?: boolean;
+  playwrightArguments?: ObserveResult | null;
+}
 
 export interface AgentAction {
   type: string;
+  reasoning?: string;
+  taskCompleted?: boolean;
+  action?: string;
+  // Tool-specific fields
+  timeMs?: number; // wait tool
+  pageText?: string; // ariaTree tool
+  pageUrl?: string; // ariaTree tool
+  instruction?: string; // various tools
+  playwrightArguments?: ObserveResult | null; // act tool
   [key: string]: unknown;
 }
 
@@ -52,6 +70,7 @@ export interface AgentHandlerOptions {
   clientOptions?: Record<string, unknown>;
   userProvidedInstructions?: string;
   agentType: AgentType;
+  experimental?: boolean;
 }
 
 export interface ActionExecutionResult {
@@ -144,3 +163,9 @@ export type ResponseInputItem =
       call_id: string;
       output: string;
     };
+
+export interface AgentInstance {
+  execute: (
+    instructionOrOptions: string | AgentExecuteOptions,
+  ) => Promise<AgentResult>;
+}

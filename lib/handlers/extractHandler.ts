@@ -1,4 +1,4 @@
-import { z, ZodTypeAny } from "zod";
+import { z, ZodTypeAny } from "zod/v3";
 import { LogLine } from "../../types/log";
 import { ZodPathSegments } from "../../types/stagehand";
 import { extract } from "../inference";
@@ -7,19 +7,25 @@ import { injectUrls, transformSchema } from "../utils";
 import { StagehandPage } from "../StagehandPage";
 import { Stagehand, StagehandFunctionName } from "../index";
 import { pageTextSchema } from "../../types/page";
-import { getAccessibilityTree } from "@/lib/a11y/utils";
+import {
+  getAccessibilityTree,
+  getAccessibilityTreeWithFrames,
+} from "@/lib/a11y/utils";
+import { EncodedId } from "@/types/context";
 
 export class StagehandExtractHandler {
   private readonly stagehand: Stagehand;
   private readonly stagehandPage: StagehandPage;
   private readonly logger: (logLine: LogLine) => void;
   private readonly userProvidedInstructions?: string;
+  private readonly experimental: boolean;
 
   constructor({
     stagehand,
     logger,
     stagehandPage,
     userProvidedInstructions,
+    experimental,
   }: {
     stagehand: Stagehand;
     logger: (message: {
@@ -30,11 +36,13 @@ export class StagehandExtractHandler {
     }) => void;
     stagehandPage: StagehandPage;
     userProvidedInstructions?: string;
+    experimental: boolean;
   }) {
     this.stagehand = stagehand;
     this.logger = logger;
     this.stagehandPage = stagehandPage;
     this.userProvidedInstructions = userProvidedInstructions;
+    this.experimental = experimental;
   }
 
   public async extract<T extends z.AnyZodObject>({
@@ -44,8 +52,9 @@ export class StagehandExtractHandler {
     llmClient,
     requestId,
     domSettleTimeoutMs,
-    useTextExtract = false,
+    useTextExtract,
     selector,
+    iframes,
   }: {
     instruction?: string;
     schema?: T;
@@ -56,6 +65,7 @@ export class StagehandExtractHandler {
     domSettleTimeoutMs?: number;
     useTextExtract?: boolean;
     selector?: string;
+    iframes?: boolean;
   } = {}): Promise<z.infer<T>> {
     const noArgsCalled = !instruction && !schema && !llmClient && !selector;
     if (noArgsCalled) {
@@ -83,6 +93,7 @@ export class StagehandExtractHandler {
       requestId,
       domSettleTimeoutMs,
       selector,
+      iframes,
     });
   }
 
@@ -90,7 +101,11 @@ export class StagehandExtractHandler {
     domSettleTimeoutMs?: number,
   ): Promise<{ page_text?: string }> {
     await this.stagehandPage._waitForSettledDom(domSettleTimeoutMs);
-    const tree = await getAccessibilityTree(this.stagehandPage, this.logger);
+    const tree = await getAccessibilityTree(
+      this.experimental,
+      this.stagehandPage,
+      this.logger,
+    );
     this.logger({
       category: "extraction",
       message: "Getting accessibility tree data",
@@ -109,6 +124,7 @@ export class StagehandExtractHandler {
     requestId,
     domSettleTimeoutMs,
     selector,
+    iframes,
   }: {
     instruction: string;
     schema: T;
@@ -117,6 +133,7 @@ export class StagehandExtractHandler {
     requestId?: string;
     domSettleTimeoutMs?: number;
     selector?: string;
+    iframes?: boolean;
   }): Promise<z.infer<T>> {
     this.logger({
       category: "extraction",
@@ -132,18 +149,47 @@ export class StagehandExtractHandler {
 
     await this.stagehandPage._waitForSettledDom(domSettleTimeoutMs);
     const targetXpath = selector?.replace(/^xpath=/, "") ?? "";
-    const tree = await getAccessibilityTree(
-      this.stagehandPage,
-      this.logger,
-      targetXpath,
-    );
+    const {
+      combinedTree: outputString,
+      combinedUrlMap: idToUrlMapping,
+      discoveredIframes,
+    } = await (iframes
+      ? getAccessibilityTreeWithFrames(
+          this.experimental,
+          this.stagehandPage,
+          this.logger,
+          targetXpath,
+        ).then(({ combinedTree, combinedUrlMap }) => ({
+          combinedTree,
+          combinedUrlMap,
+          combinedXpathMap: {} as Record<EncodedId, string>,
+          discoveredIframes: [] as undefined,
+        }))
+      : getAccessibilityTree(
+          this.experimental,
+          this.stagehandPage,
+          this.logger,
+          targetXpath,
+        ).then(({ simplified, idToUrl, iframes: frameNodes }) => ({
+          combinedTree: simplified,
+          combinedUrlMap: idToUrl as Record<EncodedId, string>,
+          combinedXpathMap: {} as Record<EncodedId, string>,
+          discoveredIframes: frameNodes,
+        })));
+
     this.logger({
       category: "extraction",
-      message: "Getting accessibility tree data",
+      message: "Got accessibility tree data",
       level: 1,
     });
-    const outputString = tree.simplified;
-    const idToUrlMapping = tree.idToUrl;
+
+    if (discoveredIframes !== undefined && discoveredIframes.length > 0) {
+      this.logger({
+        category: "extraction",
+        message: `Warning: found ${discoveredIframes.length} iframe(s) on the page. If you wish to interact with iframe content, please make sure you are setting iframes: true`,
+        level: 1,
+      });
+    }
 
     // Transform user defined schema to replace string().url() with .number()
     const [transformedSchema, urlFieldPaths] =

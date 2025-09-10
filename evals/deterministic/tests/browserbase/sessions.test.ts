@@ -15,6 +15,7 @@ test.describe("Browserbase Sessions", () => {
     bigStagehand = new Stagehand({
       ...StagehandConfig,
       env: "BROWSERBASE",
+      useAPI: false,
       browserbaseSessionCreateParams: {
         projectId: process.env.BROWSERBASE_PROJECT_ID,
         keepAlive: true,
@@ -22,7 +23,7 @@ test.describe("Browserbase Sessions", () => {
     });
     await bigStagehand.init();
     await bigStagehand.page.goto(
-      "https://docs.stagehand.dev/get_started/introduction",
+      "https://docs.stagehand.dev/first-steps/introduction",
     );
     sessionId = bigStagehand.browserbaseSessionID;
     if (!sessionId) {
@@ -35,6 +36,7 @@ test.describe("Browserbase Sessions", () => {
   test("resumes a session via sessionId", async () => {
     const stagehand = new Stagehand({
       ...StagehandConfig,
+      useAPI: false,
       env: "BROWSERBASE",
       browserbaseSessionID: sessionId,
     });
@@ -43,12 +45,12 @@ test.describe("Browserbase Sessions", () => {
     const page = stagehand.page;
 
     expect(page.url()).toBe(
-      "https://docs.stagehand.dev/get_started/introduction",
+      "https://docs.stagehand.dev/first-steps/introduction",
     );
-    await stagehand.close();
   });
   test("resumes a session via CDP URL", async () => {
     const session = await browserbase.sessions.retrieve(sessionId);
+
     const stagehand = new Stagehand({
       ...StagehandConfig,
       env: "LOCAL",
@@ -61,7 +63,7 @@ test.describe("Browserbase Sessions", () => {
     const page = stagehand.page;
 
     expect(page.url()).toBe(
-      "https://docs.stagehand.dev/get_started/introduction",
+      "https://docs.stagehand.dev/first-steps/introduction",
     );
   });
 });

@@ -1,56 +1,55 @@
+import { ApiResponse, ErrorResponse } from "@/types/api";
+import { GotoOptions } from "@/types/playwright";
 import { Browserbase } from "@browserbasehq/sdk";
-import { Browser, chromium } from "@playwright/test";
 import dotenv from "dotenv";
 import fs from "fs";
 import os from "os";
 import path from "path";
+import { Browser, chromium } from "playwright";
+import { z } from "zod/v3";
+import { AgentExecuteOptions, AgentResult } from "../types/agent";
 import { BrowserResult } from "../types/browser";
 import { EnhancedContext } from "../types/context";
 import { LogLine } from "../types/log";
-import { AvailableModel } from "../types/model";
+import { AvailableModel, ClientOptions } from "../types/model";
 import { BrowserContext, Page } from "../types/page";
 import {
+  ActOptions,
+  AgentConfig,
   ConstructorParams,
+  ExtractOptions,
+  HistoryEntry,
   InitResult,
   LocalBrowserLaunchOptions,
-  AgentConfig,
-  StagehandMetrics,
-  StagehandFunctionName,
-  HistoryEntry,
-  ActOptions,
-  ExtractOptions,
   ObserveOptions,
+  StagehandFunctionName,
+  StagehandMetrics,
 } from "../types/stagehand";
+import {
+  InvalidAISDKModelFormatError,
+  MissingEnvironmentVariableError,
+  StagehandError,
+  StagehandInitError,
+  StagehandNotInitializedError,
+  UnsupportedAISDKModelProviderError,
+  UnsupportedModelError,
+} from "../types/stagehandErrors";
 import { StagehandContext } from "./StagehandContext";
 import { StagehandPage } from "./StagehandPage";
 import { StagehandAPI } from "./api";
 import { scriptContent } from "./dom/build/scriptContent";
 import { LLMClient } from "./llm/LLMClient";
 import { LLMProvider } from "./llm/LLMProvider";
-import { ClientOptions } from "../types/model";
-import { isRunningInBun, loadApiKeyFromEnv } from "./utils";
-import { ApiResponse, ErrorResponse } from "@/types/api";
-import { AgentExecuteOptions, AgentResult } from "../types/agent";
-import { StagehandAgentHandler } from "./handlers/agentHandler";
-import { StagehandOperatorHandler } from "./handlers/operatorHandler";
+import { CuaAgentHandler } from "./handlers/cuaAgentHandler";
+import { StagehandAgentHandler } from "./handlers/stagehandAgentHandler";
 import { StagehandLogger } from "./logger";
-
-import {
-  StagehandError,
-  StagehandNotInitializedError,
-  StagehandEnvironmentError,
-  MissingEnvironmentVariableError,
-  UnsupportedModelError,
-  UnsupportedAISDKModelProviderError,
-  InvalidAISDKModelFormatError,
-  StagehandInitError,
-} from "../types/stagehandErrors";
-import { z } from "zod";
-import { GotoOptions } from "@/types/playwright";
+import { connectToMCPServer } from "./mcp/connection";
+import { resolveTools } from "./mcp/utils";
+import { isRunningInBun, loadApiKeyFromEnv } from "./utils";
 
 dotenv.config({ path: ".env" });
 
-const DEFAULT_MODEL_NAME = "gpt-4o";
+const DEFAULT_MODEL_NAME = "openai/gpt-4.1-mini";
 
 // Initialize the global logger
 let globalLogger: StagehandLogger;
@@ -74,7 +73,7 @@ async function getBrowser(
   env: "LOCAL" | "BROWSERBASE" = "LOCAL",
   headless: boolean = false,
   logger: (message: LogLine) => void,
-  browserbaseSessionCreateParams?: Browserbase.Sessions.SessionCreateParams,
+  browserbaseSessionCreateParams?: ConstructorParams["browserbaseSessionCreateParams"],
   browserbaseSessionID?: string,
   localBrowserLaunchOptions?: LocalBrowserLaunchOptions,
 ): Promise<BrowserResult> {
@@ -167,6 +166,7 @@ async function getBrowser(
           stagehand: "true",
         },
       });
+      // Final projectId used: browserbaseSessionCreateParams.projectId || projectId
 
       sessionId = session.id;
       connectUrl = session.connectUrl;
@@ -375,10 +375,10 @@ export class Stagehand {
   public verbose: 0 | 1 | 2;
   public llmProvider: LLMProvider;
   public enableCaching: boolean;
-  private apiKey: string | undefined;
+  protected apiKey: string | undefined;
   private projectId: string | undefined;
   private externalLogger?: (logLine: LogLine) => void;
-  private browserbaseSessionCreateParams?: Browserbase.Sessions.SessionCreateParams;
+  private browserbaseSessionCreateParams?: ConstructorParams["browserbaseSessionCreateParams"];
   public variables: { [key: string]: unknown };
   private contextPath?: string;
   public llmClient: LLMClient;
@@ -394,11 +394,36 @@ export class Stagehand {
   public readonly logInferenceToFile?: boolean;
   private stagehandLogger: StagehandLogger;
   private disablePino: boolean;
-  private modelClientOptions: ClientOptions;
+  protected modelClientOptions: ClientOptions;
   private _env: "LOCAL" | "BROWSERBASE";
   private _browser: Browser | undefined;
   private _isClosed: boolean = false;
   private _history: Array<HistoryEntry> = [];
+  public readonly experimental: boolean;
+  private _livePageProxy?: Page;
+
+  private createLivePageProxy<T extends Page>(): T {
+    const proto = Object.getPrototypeOf(this.stagehandPage.page) as object;
+    const target = Object.create(proto) as T;
+
+    const handler: ProxyHandler<T> = {
+      get: (_t, prop, receiver) => {
+        const real = this.stagehandPage.page as unknown as T;
+        const value = Reflect.get(real, prop, receiver);
+        return typeof value === "function" ? value.bind(real) : value;
+      },
+      set: (_t, prop, value) => {
+        const real = this.stagehandPage.page as unknown as T;
+        Reflect.set(real, prop, value);
+        return true;
+      },
+      has: (_t, prop) => prop in (this.stagehandPage.page as unknown as T),
+      getPrototypeOf: () => proto,
+    };
+
+    return new Proxy(target, handler);
+  }
+
   public get history(): ReadonlyArray<HistoryEntry> {
     return Object.freeze([...this._history]);
   }
@@ -410,7 +435,10 @@ export class Stagehand {
     if (!this.stagehandContext) {
       throw new StagehandNotInitializedError("page");
     }
-    return this.stagehandPage.page;
+    if (!this._livePageProxy) {
+      this._livePageProxy = this.createLivePageProxy<Page>();
+    }
+    return this._livePageProxy;
   }
 
   public stagehandMetrics: StagehandMetrics = {
@@ -499,12 +527,13 @@ export class Stagehand {
       modelName,
       modelClientOptions,
       systemPrompt,
-      useAPI,
+      useAPI = true,
       localBrowserLaunchOptions,
       waitForCaptchaSolves = false,
       logInferenceToFile = false,
       selfHeal = false,
       disablePino,
+      experimental = false,
     }: ConstructorParams = {
       env: "BROWSERBASE",
     },
@@ -528,7 +557,6 @@ export class Stagehand {
 
     this.llmProvider =
       llmProvider || new LLMProvider(this.logger, this.enableCaching);
-
     this.apiKey = apiKey ?? process.env.BROWSERBASE_API_KEY;
     this.projectId = projectId ?? process.env.BROWSERBASE_PROJECT_ID;
 
@@ -553,6 +581,7 @@ export class Stagehand {
     // Update logger verbosity level
     this.stagehandLogger.setVerbosity(this.verbose);
     this.modelName = modelName ?? DEFAULT_MODEL_NAME;
+    this.usingAPI = useAPI;
 
     let modelApiKey: string | undefined;
 
@@ -587,6 +616,12 @@ export class Stagehand {
 
     if (llmClient) {
       this.llmClient = llmClient;
+      this.logger({
+        category: "init",
+        message: "Custom LLM clients are currently not supported in API mode",
+        level: 1,
+      });
+      this.usingAPI = false;
     } else {
       try {
         // try to set a default LLM client
@@ -610,14 +645,10 @@ export class Stagehand {
     this.browserbaseSessionCreateParams = browserbaseSessionCreateParams;
     this.browserbaseSessionID = browserbaseSessionID;
     this.userProvidedInstructions = systemPrompt;
-    this.usingAPI = useAPI ?? false;
+
     if (this.usingAPI && env === "LOCAL") {
-      throw new StagehandEnvironmentError("LOCAL", "BROWSERBASE", "API mode");
-    } else if (this.usingAPI && !process.env.STAGEHAND_API_URL) {
-      throw new MissingEnvironmentVariableError(
-        "STAGEHAND_API_URL",
-        "API mode",
-      );
+      // Make env supersede useAPI
+      this.usingAPI = false;
     } else if (
       this.usingAPI &&
       this.llmClient &&
@@ -637,6 +668,14 @@ export class Stagehand {
     this.logInferenceToFile = logInferenceToFile;
     this.selfHeal = selfHeal;
     this.disablePino = disablePino;
+    this.experimental = experimental;
+    if (this.experimental) {
+      this.stagehandLogger.warn(
+        "Experimental mode is enabled. This is a beta feature and may break at any time. Enabling experimental mode will disable the API",
+      );
+      // Disable API mode in experimental mode
+      this.usingAPI = false;
+    }
   }
 
   private registerSignalHandlers() {
@@ -688,6 +727,13 @@ export class Stagehand {
     }
   }
 
+  public get downloadsPath(): string {
+    return this.env === "BROWSERBASE"
+      ? "downloads"
+      : (this.localBrowserLaunchOptions?.downloadsPath ??
+          path.resolve(process.cwd(), "downloads"));
+  }
+
   public get context(): EnhancedContext {
     if (!this.stagehandContext) {
       throw new StagehandNotInitializedError("context");
@@ -712,7 +758,7 @@ export class Stagehand {
       });
 
       const modelApiKey = this.modelClientOptions?.apiKey;
-      const { sessionId } = await this.apiClient.init({
+      const { sessionId, available } = await this.apiClient.init({
         modelName: this.modelName,
         modelApiKey: modelApiKey,
         domSettleTimeoutMs: this.domSettleTimeoutMs,
@@ -725,6 +771,9 @@ export class Stagehand {
         browserbaseSessionCreateParams: this.browserbaseSessionCreateParams,
         browserbaseSessionID: this.browserbaseSessionID,
       });
+      if (!available) {
+        this.apiClient = null;
+      }
       this.browserbaseSessionID = sessionId;
     }
 
@@ -780,6 +829,13 @@ export class Stagehand {
       content: guardedScript,
     });
 
+    const session = await this.context.newCDPSession(this.page);
+    await session.send("Browser.setDownloadBehavior", {
+      behavior: "allow",
+      downloadPath: this.downloadsPath,
+      eventsEnabled: true,
+    });
+
     this.browserbaseSessionID = sessionId;
 
     return { debugUrl, sessionUrl, sessionId };
@@ -809,6 +865,7 @@ export class Stagehand {
           throw new StagehandError((body as ErrorResponse).message);
         }
       }
+      this.apiClient = null;
       return;
     } else {
       await this.context.close();
@@ -817,7 +874,10 @@ export class Stagehand {
       }
     }
 
-    if (this.contextPath) {
+    if (
+      this.contextPath &&
+      !this.localBrowserLaunchOptions?.preserveUserDataDir
+    ) {
       try {
         fs.rmSync(this.contextPath, { recursive: true, force: true });
       } catch (e) {
@@ -854,33 +914,30 @@ export class Stagehand {
     ) => Promise<AgentResult>;
   } {
     if (!options || !options.provider) {
-      // use open operator agent
+      const executionModel = options?.executionModel;
+      const systemInstructions = options?.instructions;
+
       return {
         execute: async (instructionOrOptions: string | AgentExecuteOptions) => {
-          return new StagehandOperatorHandler(
+          if (options?.integrations && !this.experimental) {
+            throw new StagehandError(
+              "MCP integrations are an experimental feature. Please enable experimental mode by setting experimental: true in the Stagehand constructor params.",
+            );
+          }
+          const tools = options?.integrations
+            ? await resolveTools(options?.integrations, options?.tools)
+            : (options?.tools ?? {});
+          return new StagehandAgentHandler(
             this.stagehandPage,
             this.logger,
             this.llmClient,
+            executionModel,
+            systemInstructions,
+            tools,
           ).execute(instructionOrOptions);
         },
       };
     }
-
-    const agentHandler = new StagehandAgentHandler(
-      this,
-      this.stagehandPage,
-      this.logger,
-      {
-        modelName: options.model,
-        clientOptions: options.options,
-        userProvidedInstructions:
-          options.instructions ??
-          `You are a helpful assistant that can use a web browser.
-      You are currently on the following page: ${this.stagehandPage.page.url()}.
-      Do not ask follow up questions, the user will trust your judgement.`,
-        agentType: options.provider,
-      },
-    );
 
     this.log({
       category: "agent",
@@ -890,6 +947,34 @@ export class Stagehand {
 
     return {
       execute: async (instructionOrOptions: string | AgentExecuteOptions) => {
+        // Check if integrations are being used without experimental flag
+        if (options?.integrations && !this.experimental) {
+          throw new StagehandError(
+            "MCP integrations are an experimental feature. Please enable experimental mode by setting experimental: true in the Stagehand constructor params.",
+          );
+        }
+
+        const tools = options?.integrations
+          ? await resolveTools(options?.integrations, options?.tools)
+          : (options?.tools ?? {});
+
+        const agentHandler = new CuaAgentHandler(
+          this,
+          this.stagehandPage,
+          this.logger,
+          {
+            modelName: options.model,
+            clientOptions: options.options,
+            userProvidedInstructions:
+              options.instructions ??
+              `You are a helpful assistant that can use a web browser.
+        You are currently on the following page: ${this.stagehandPage.page.url()}.
+        Do not ask follow up questions, the user will trust your judgement.`,
+            agentType: options.provider,
+          },
+          tools,
+        );
+
         const executeOptions: AgentExecuteOptions =
           typeof instructionOrOptions === "string"
             ? { instruction: instructionOrOptions }
@@ -933,14 +1018,14 @@ export class Stagehand {
   }
 }
 
+export * from "../types/agent";
 export * from "../types/browser";
 export * from "../types/log";
 export * from "../types/model";
 export * from "../types/page";
 export * from "../types/playwright";
 export * from "../types/stagehand";
-export * from "../types/operator";
-export * from "../types/agent";
-export * from "./llm/LLMClient";
-export * from "../types/stagehandErrors";
 export * from "../types/stagehandApiErrors";
+export * from "../types/stagehandErrors";
+export * from "./llm/LLMClient";
+export { connectToMCPServer };

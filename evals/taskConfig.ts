@@ -71,16 +71,14 @@ const config = JSON.parse(fs.readFileSync(configPath, "utf-8")) satisfies {
 type TaskConfig = {
   name: string;
   categories: string[];
-  extract_method?: string;
 };
 const tasksConfig = config.tasks as TaskConfig[];
 
 const tasksByName = tasksConfig.reduce<
-  Record<string, { categories: string[]; extractMethod?: string }>
+  Record<string, { categories: string[] }>
 >((acc, task) => {
   acc[task.name] = {
     categories: task.categories,
-    extractMethod: task.extract_method,
   };
   return acc;
 }, {});
@@ -100,11 +98,19 @@ if (filterByEvalName && !tasksByName[filterByEvalName]) {
  */
 const DEFAULT_EVAL_MODELS = process.env.EVAL_MODELS
   ? process.env.EVAL_MODELS.split(",")
-  : ["gemini-2.0-flash", "gpt-4.1-mini", "claude-3-5-sonnet-latest"];
+  : [
+      "google/gemini-2.0-flash",
+      "openai/gpt-4.1-mini",
+      "anthropic/claude-3-5-sonnet-latest",
+    ];
 
 const DEFAULT_AGENT_MODELS = process.env.EVAL_AGENT_MODELS
   ? process.env.EVAL_AGENT_MODELS.split(",")
-  : ["computer-use-preview", "claude-3-7-sonnet-20250219"];
+  : [
+      "computer-use-preview-2025-03-11",
+      "claude-sonnet-4-20250514",
+      "anthropic/claude-sonnet-4-20250514",
+    ];
 
 /**
  * getModelList:
@@ -115,7 +121,7 @@ const DEFAULT_AGENT_MODELS = process.env.EVAL_AGENT_MODELS
 const getModelList = (category?: string): string[] => {
   const provider = process.env.EVAL_PROVIDER?.toLowerCase();
 
-  if (category === "agent") {
+  if (category === "agent" || category === "external_agent_benchmarks") {
     return DEFAULT_AGENT_MODELS;
   }
 
